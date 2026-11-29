@@ -10,6 +10,11 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
+	"github.com/prometheus/common/expfmt"
 )
 
 var urls = []string{
@@ -246,6 +251,13 @@ func TestClientCancelKeepsBackendAlive(t *testing.T) {
 	if !p.Backends()[0].IsAlive() {
 		t.Error("backend was marked down because the client went away")
 	}
+	// The metrics must say the client left, not that the backend failed.
+	if got := testutil.ToFloat64(p.metrics.requests.WithLabelValues("499")); got != 1 {
+		t.Errorf("steer_requests_total{code=\"499\"} = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(p.metrics.attempts.WithLabelValues(srv.URL, "canceled")); got != 1 {
+		t.Errorf("steer_backend_requests_total{code=\"canceled\"} = %v, want 1", got)
+	}
 }
 
 func TestHealthCheckTakesBackendsOutAndBringsThemBack(t *testing.T) {
@@ -415,5 +427,194 @@ func TestLeastConnectionsSharesTiesFairlyAroundABusyBackend(t *testing.T) {
 	}
 	if counts[busy.URL.Host] != 0 || counts["localhost:8081"] != 150 || counts["localhost:8082"] != 150 {
 		t.Errorf("uneven split around a busy backend: %v", counts)
+	}
+}
+
+// A retried request is one request to the client, but one attempt at each
+// backend it tried. The metrics must show both views.
+func TestMetricsCountRequestsAndAttempts(t *testing.T) {
+	live, _ := startBackend(t, "live")
+	dead := deadURL()
+	p, err := New([]string{dead, live.URL}, RoundRobin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	do(t, p, http.MethodGet, nil) // hits dead first, retried on live
+
+	checks := []struct {
+		name string
+		c    prometheus.Collector
+		want float64
+	}{
+		{"requests{code=200}", p.metrics.requests.WithLabelValues("200"), 1},
+		{"attempts{dead,error}", p.metrics.attempts.WithLabelValues(dead, "error"), 1},
+		{"attempts{live,200}", p.metrics.attempts.WithLabelValues(live.URL, "200"), 1},
+	}
+	for _, c := range checks {
+		if got := testutil.ToFloat64(c.c); got != c.want {
+			t.Errorf("%s = %v, want %v", c.name, got, c.want)
+		}
+	}
+	// One request, so one observation in the client-facing histogram, even
+	// though it took two attempts.
+	var m dto.Metric
+	if err := p.metrics.duration.Write(&m); err != nil {
+		t.Fatal(err)
+	}
+	if n := m.GetHistogram().GetSampleCount(); n != 1 {
+		t.Errorf("request duration histogram has %d observations, want 1", n)
+	}
+}
+
+func TestMetricsCount503(t *testing.T) {
+	a, b := deadURL(), deadURL()
+	p, err := New([]string{a, b}, RoundRobin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	do(t, p, http.MethodGet, nil)
+
+	if got := testutil.ToFloat64(p.metrics.requests.WithLabelValues("503")); got != 1 {
+		t.Errorf("requests{code=503} = %v, want 1", got)
+	}
+	for _, u := range []string{a, b} {
+		if got := testutil.ToFloat64(p.metrics.attempts.WithLabelValues(u, "error")); got != 1 {
+			t.Errorf("attempts{%s,error} = %v, want 1", u, got)
+		}
+	}
+}
+
+// The gauges read each backend's state at scrape time, so they're never stale.
+func TestRegisterExposesBackendGauges(t *testing.T) {
+	p, err := New(urls, LeastConnections)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := prometheus.NewRegistry()
+	if err := p.Register(reg); err != nil {
+		t.Fatal(err)
+	}
+
+	b := p.Backends()
+	b[0].active.Store(3)
+	b[1].SetAlive(false, "test")
+
+	want := `
+# HELP steer_backend_in_flight Requests the backend is handling right now.
+# TYPE steer_backend_in_flight gauge
+steer_backend_in_flight{backend="http://localhost:8081"} 3
+steer_backend_in_flight{backend="http://localhost:8082"} 0
+steer_backend_in_flight{backend="http://localhost:8083"} 0
+# HELP steer_backend_up 1 if the backend is in rotation, 0 if not.
+# TYPE steer_backend_up gauge
+steer_backend_up{backend="http://localhost:8081"} 1
+steer_backend_up{backend="http://localhost:8082"} 0
+steer_backend_up{backend="http://localhost:8083"} 1
+`
+	if err := testutil.GatherAndCompare(reg, strings.NewReader(want),
+		"steer_backend_in_flight", "steer_backend_up"); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestStatusRecorderRemembersTheFinalStatus(t *testing.T) {
+	cases := map[string]struct {
+		write func(w http.ResponseWriter)
+		want  int
+	}{
+		"explicit code":   {func(w http.ResponseWriter) { w.WriteHeader(404) }, 404},
+		"body only":       {func(w http.ResponseWriter) { io.WriteString(w, "hi") }, 200},
+		"first code wins": {func(w http.ResponseWriter) { w.WriteHeader(500); w.WriteHeader(200) }, 500},
+		"1xx is skipped":  {func(w http.ResponseWriter) { w.WriteHeader(103); w.WriteHeader(204) }, 204},
+		"nothing written": {func(w http.ResponseWriter) {}, 0},
+	}
+	for name, c := range cases {
+		rec := &statusRecorder{ResponseWriter: httptest.NewRecorder()}
+		c.write(rec)
+		if rec.status != c.want {
+			t.Errorf("%s: status = %d, want %d", name, rec.status, c.want)
+		}
+	}
+}
+
+// ReverseProxy flushes streaming responses through http.ResponseController,
+// which only finds the real writer's Flush via Unwrap.
+func TestStatusRecorderStillFlushes(t *testing.T) {
+	inner := httptest.NewRecorder()
+	rec := &statusRecorder{ResponseWriter: inner}
+	if err := http.NewResponseController(rec).Flush(); err != nil {
+		t.Fatalf("Flush through the wrapper failed: %v", err)
+	}
+	if !inner.Flushed {
+		t.Error("the real ResponseWriter was never flushed")
+	}
+}
+
+func TestParseBuckets(t *testing.T) {
+	got, err := ParseBuckets("500us, 5ms,250ms,1s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []float64{0.0005, 0.005, 0.25, 1}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("bucket %d = %v, want %v", i, got[i], want[i])
+		}
+	}
+
+	if b, err := ParseBuckets(""); b != nil || err != nil {
+		t.Errorf(`ParseBuckets("") = %v, %v; want nil, nil (use the defaults)`, b, err)
+	}
+	if _, err := ParseBuckets("5ms,0.3"); err == nil {
+		t.Error("expected an error for a number with no unit")
+	}
+}
+
+func TestNewRejectsBadBuckets(t *testing.T) {
+	cases := map[string][]float64{
+		"empty":       {},
+		"zero":        {0, 0.1},
+		"going down":  {0.1, 0.05},
+		"a duplicate": {0.1, 0.1},
+	}
+	for name, b := range cases {
+		if _, err := New(urls, RoundRobin, WithLatencyBuckets(b)); err == nil {
+			t.Errorf("%s: expected an error for buckets %v", name, b)
+		}
+	}
+}
+
+// The custom boundaries must be the ones Prometheus sees.
+func TestCustomBucketsReachMetrics(t *testing.T) {
+	live, _ := startBackend(t, "live")
+	p, err := New([]string{live.URL}, RoundRobin, WithLatencyBuckets([]float64{0.25, 0.3}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := prometheus.NewRegistry()
+	if err := p.Register(reg); err != nil {
+		t.Fatal(err)
+	}
+	do(t, p, http.MethodGet, nil) // a fast request: lands in every bucket
+
+	// _sum varies from run to run, so check just the bucket lines.
+	got, err := testutil.GatherAndFormat(reg, expfmt.TypeTextPlain, "steer_request_duration_seconds")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range []string{
+		`steer_request_duration_seconds_bucket{le="0.25"} 1`,
+		`steer_request_duration_seconds_bucket{le="0.3"} 1`,
+		`steer_request_duration_seconds_bucket{le="+Inf"} 1`,
+	} {
+		if !strings.Contains(string(got), line) {
+			t.Errorf("missing %q in:\n%s", line, got)
+		}
+	}
+	if strings.Contains(string(got), `le="0.005"`) {
+		t.Errorf("default buckets still present:\n%s", got)
 	}
 }

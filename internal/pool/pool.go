@@ -5,11 +5,13 @@ package pool
 import (
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"sync/atomic"
+
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 // Backend is one upstream server, plus the proxy that forwards to it.
@@ -43,11 +45,11 @@ func (b *Backend) SetAlive(alive bool, reason string) {
 	if b.alive.Swap(alive) == alive {
 		return
 	}
-	state := "DOWN"
 	if alive {
-		state = "UP"
+		slog.Info("backend up", "backend", b.URL.String(), "reason", reason)
+		return
 	}
-	log.Printf("backend %s is %s (%s)", b.URL, state, reason)
+	slog.Warn("backend down", "backend", b.URL.String(), "reason", reason)
 }
 
 // Strategy is how the pool picks a backend for each request.
@@ -66,11 +68,14 @@ type Pool struct {
 	backends []*Backend
 	strategy Strategy
 	next     atomic.Uint64 // how many picks have been made so far
+	metrics  *metrics
 }
 
 // New builds a pool from backend URLs like "http://localhost:8081".
 // Backends start out alive; the health checker corrects that within one check.
-func New(rawURLs []string, strategy Strategy) (*Pool, error) {
+// Options, like WithLatencyBuckets, are optional settings; leave them out to
+// get the defaults.
+func New(rawURLs []string, strategy Strategy, opts ...Option) (*Pool, error) {
 	if len(rawURLs) == 0 {
 		return nil, errors.New("pool needs at least one backend")
 	}
@@ -78,7 +83,15 @@ func New(rawURLs []string, strategy Strategy) (*Pool, error) {
 		return nil, fmt.Errorf("unknown strategy %q (want %q or %q)", strategy, RoundRobin, LeastConnections)
 	}
 
-	p := &Pool{strategy: strategy}
+	cfg := config{buckets: prometheus.DefBuckets}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	if err := checkBuckets(cfg.buckets); err != nil {
+		return nil, err
+	}
+
+	p := &Pool{strategy: strategy, metrics: newMetrics(cfg.buckets)}
 	for _, raw := range rawURLs {
 		u, err := url.Parse(raw)
 		if err != nil {
