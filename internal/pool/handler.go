@@ -2,7 +2,9 @@ package pool
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"strconv"
 	"time"
@@ -18,13 +20,25 @@ const statusClientClosed = 499
 type failureKey struct{}
 
 // ServeHTTP forwards a request to a healthy backend. If the backend can't be
-// reached, it's taken out of rotation and, when that's safe, the request is
-// retried on another one.
+// reached or doesn't answer in time, it's taken out of rotation and, when
+// that's safe, the request is retried on another one.
 func (p *Pool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
+
+	// client is cancelled if the client hangs up. r's context gets steer's
+	// own deadline on top, so there are two ways a request can be cut short,
+	// and steer needs to tell them apart.
+	client := r.Context()
+	if p.requestTimeout > 0 {
+		ctx, cancel := context.WithTimeout(client, p.requestTimeout)
+		defer cancel()
+		r = r.WithContext(ctx)
+	}
+
 	rec := &statusRecorder{ResponseWriter: w}
 	tried := map[*Backend]bool{}
 	var last *Backend
+	finished := false
 
 	// However the request ends, count it and log it exactly once.
 	defer func() {
@@ -34,6 +48,14 @@ func (p *Pool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// means the client went away first.
 			code = statusClientClosed
 		}
+
+		// forward only fails to finish when ReverseProxy panics to abort a
+		// response it has already started sending (http.ErrAbortHandler).
+		// If the client is still there, it got part of a response: a status
+		// code, probably 200, and half a body, or only a closed connection
+		// if nothing had left steer's buffers yet.
+		aborted := !finished && rec.status != 0 && client.Err() == nil
+
 		elapsed := time.Since(start)
 		p.metrics.requests.WithLabelValues(strconv.Itoa(code)).Inc()
 		p.metrics.duration.Observe(elapsed.Seconds())
@@ -42,52 +64,88 @@ func (p *Pool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if last != nil {
 			backend = last.URL.String()
 		}
-		slog.Info("request",
+		attrs := []any{
 			"method", r.Method,
 			"path", r.URL.Path,
 			"status", code,
 			"backend", backend,
 			"attempts", len(tried),
-			"duration_ms", float64(elapsed.Microseconds())/1000,
-		)
+			"duration_ms", float64(elapsed.Microseconds()) / 1000,
+		}
+		level := slog.LevelInfo
+		if aborted {
+			p.metrics.aborted.Inc()
+			attrs = append(attrs, "aborted", true)
+			level = slog.LevelWarn
+		}
+		slog.Log(context.Background(), level, "request", attrs...)
 	}()
 
-	for {
-		b := p.Next(tried)
-		if b == nil {
-			http.Error(rec, "no healthy backends", http.StatusServiceUnavailable)
-			return
-		}
-		tried[b] = true
-		last = b
+	// forward is the pick, try, maybe retry loop. It's a closure so it can
+	// update tried and last, which the deferred function above reads.
+	forward := func() {
+		for {
+			b := p.Next(tried)
+			if b == nil {
+				http.Error(rec, "no healthy backends", http.StatusServiceUnavailable)
+				return
+			}
+			tried[b] = true
+			last = b
 
-		slog.Debug("picked backend", "path", r.URL.Path, "backend", b.URL.String(), "in_flight", b.Active())
-		err := b.serve(rec, r, p.metrics)
-		if err == nil {
-			return
-		}
+			slog.Debug("picked backend", "path", r.URL.Path, "backend", b.URL.String(), "in_flight", b.Active())
+			err := b.serve(rec, r, p.metrics)
+			if err == nil {
+				return
+			}
 
-		// If the client hung up, the backend did nothing wrong. Don't take a
-		// healthy backend out of rotation because someone closed a tab.
-		if r.Context().Err() != nil {
-			return
-		}
+			// If the client hung up, the backend did nothing wrong. Don't take a
+			// healthy backend out of rotation because someone closed a tab.
+			if client.Err() != nil {
+				return
+			}
 
-		retry := retryable(r)
-		slog.Warn("backend attempt failed",
-			"method", r.Method,
-			"path", r.URL.Path,
-			"backend", b.URL.String(),
-			"error", err.Error(),
-			"will_retry", retry,
-		)
-		b.SetAlive(false, "request failed")
+			// steer's deadline for the whole request ran out. The backend may
+			// only have had the last few milliseconds of the budget, after
+			// other backends used up the rest, so leave it in rotation.
+			if r.Context().Err() != nil {
+				slog.Warn("request timed out",
+					"method", r.Method,
+					"path", r.URL.Path,
+					"backend", b.URL.String(),
+					"timeout", p.requestTimeout.String(),
+				)
+				http.Error(rec, "gateway timeout", http.StatusGatewayTimeout)
+				return
+			}
 
-		if !retry {
-			http.Error(rec, "bad gateway", http.StatusBadGateway)
-			return
+			timeout := isTimeout(err)
+			retry := retryable(r)
+			slog.Warn("backend attempt failed",
+				"method", r.Method,
+				"path", r.URL.Path,
+				"backend", b.URL.String(),
+				"error", err.Error(),
+				"will_retry", retry,
+			)
+			reason := "request failed"
+			if timeout {
+				reason = "request timed out"
+			}
+			b.SetAlive(false, reason)
+
+			if !retry {
+				if timeout {
+					http.Error(rec, "gateway timeout", http.StatusGatewayTimeout)
+				} else {
+					http.Error(rec, "bad gateway", http.StatusBadGateway)
+				}
+				return
+			}
 		}
 	}
+	forward()
+	finished = true
 }
 
 // retryable reports whether a request can safely be sent a second time.
@@ -102,33 +160,52 @@ func retryable(r *http.Request) bool {
 	return false
 }
 
+// isTimeout reports whether err means something ran out of time: connecting,
+// waiting for headers, or a context deadline. All of those satisfy net.Error
+// with Timeout() true.
+func isTimeout(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
 // serve forwards one request to b, counting it as in flight while it runs,
 // records the attempt in m, and returns the error if it failed.
 //
-// The decrement is deferred so it happens however the call ends, including
-// the panic net/http uses to abort a response. A count that only ever went
-// up would make the backend look permanently busy.
+// The bookkeeping is deferred so it happens however the call ends, including
+// the panic ReverseProxy uses to abort a response it has already started
+// sending. In phase 5 only the decrement was deferred, so an attempt that
+// ended that way was never counted.
 func (b *Backend) serve(w *statusRecorder, r *http.Request, m *metrics) (err error) {
 	b.active.Add(1)
-	defer b.active.Add(-1)
-
 	start := time.Now()
+	done := false
+	defer func() {
+		b.active.Add(-1)
+		backend := b.URL.String()
+		m.attempts.WithLabelValues(backend, outcome(r.Context(), err, done, w.status)).Inc()
+		m.attemptDuration.WithLabelValues(backend).Observe(time.Since(start).Seconds())
+	}()
+
 	ctx := context.WithValue(r.Context(), failureKey{}, &err)
 	b.Proxy.ServeHTTP(w, r.WithContext(ctx))
-
-	// A failed attempt writes nothing (see recordFailure), so w.status is
-	// only set if this backend answered.
-	var code string
-	switch {
-	case err == nil:
-		code = strconv.Itoa(w.status)
-	case r.Context().Err() != nil:
-		code = "canceled" // the client hung up: not the backend's fault
-	default:
-		code = "error"
-	}
-	backend := b.URL.String()
-	m.attempts.WithLabelValues(backend, code).Inc()
-	m.attemptDuration.WithLabelValues(backend).Observe(time.Since(start).Seconds())
+	done = true
 	return err
+}
+
+// outcome is the code label for one attempt: the backend's status code if it
+// answered in full, otherwise what went wrong. A failed attempt writes
+// nothing (see recordFailure), so status is only set if the backend answered.
+func outcome(ctx context.Context, err error, done bool, status int) string {
+	switch {
+	case done && err == nil:
+		return strconv.Itoa(status)
+	case isTimeout(err), errors.Is(ctx.Err(), context.DeadlineExceeded):
+		return "timeout"
+	case ctx.Err() != nil:
+		return "canceled" // the client hung up: not the backend's fault
+	case !done:
+		return "aborted" // the answer started, then broke off
+	default:
+		return "error"
+	}
 }

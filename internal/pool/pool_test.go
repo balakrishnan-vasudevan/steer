@@ -618,3 +618,252 @@ func TestCustomBucketsReachMetrics(t *testing.T) {
 		t.Errorf("default buckets still present:\n%s", got)
 	}
 }
+
+// hungBackend runs a test server that accepts requests and never answers
+// them, until the caller gives up or the test ends.
+func hungBackend(t *testing.T) *httptest.Server {
+	t.Helper()
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
+	return srv
+}
+
+// The point of phase 6: a backend that never answers can't hold a request
+// forever. A POST can't be retried, so the client gets a 504.
+func TestBackendTimeoutIs504ForPost(t *testing.T) {
+	hung := hungBackend(t)
+	p, err := New([]string{hung.URL}, RoundRobin, WithBackendTimeout(50*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	rec := do(t, p, http.MethodPost, strings.NewReader("order=1"))
+	if rec.Code != http.StatusGatewayTimeout {
+		t.Errorf("got %d, want 504", rec.Code)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("took %s, want about 50ms", elapsed)
+	}
+	if p.Backends()[0].IsAlive() {
+		t.Error("a backend that timed out should be out of rotation")
+	}
+	if got := testutil.ToFloat64(p.metrics.attempts.WithLabelValues(hung.URL, "timeout")); got != 1 {
+		t.Errorf("steer_backend_requests_total{code=\"timeout\"} = %v, want 1", got)
+	}
+}
+
+// A GET that times out is retried on another backend, like a connection
+// failure in phase 3, so the client still gets an answer.
+func TestBackendTimeoutRetriesGet(t *testing.T) {
+	hung := hungBackend(t)
+	live, _ := startBackend(t, "live")
+	p, err := New([]string{hung.URL, live.URL}, RoundRobin, WithBackendTimeout(50*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Round robin starts at the hung backend.
+	rec := do(t, p, http.MethodGet, nil)
+	if rec.Code != http.StatusOK || rec.Body.String() != "live" {
+		t.Errorf("got %d %q, want 200 \"live\"", rec.Code, rec.Body.String())
+	}
+}
+
+// The request timeout is the client's whole budget. Retries spend it, and
+// when it runs out the client gets a 504, however many backends are left.
+// The backend that was running when it ran out stays in rotation: it may
+// only have had the last few milliseconds.
+func TestRequestTimeoutCoversRetries(t *testing.T) {
+	a, b := hungBackend(t), hungBackend(t)
+	p, err := New([]string{a.URL, b.URL}, RoundRobin,
+		WithBackendTimeout(300*time.Millisecond), WithRequestTimeout(400*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	rec := do(t, p, http.MethodGet, nil)
+	elapsed := time.Since(start)
+	if rec.Code != http.StatusGatewayTimeout {
+		t.Errorf("got %d, want 504", rec.Code)
+	}
+	// a times out at 300ms, then b gets the remaining 100ms. Two full
+	// backend timeouts would be 600ms.
+	if elapsed < 400*time.Millisecond || elapsed > 550*time.Millisecond {
+		t.Errorf("took %s, want just over the 400ms request timeout", elapsed)
+	}
+	if p.Backends()[0].IsAlive() {
+		t.Error("a used its whole backend timeout and should be out of rotation")
+	}
+	if !p.Backends()[1].IsAlive() {
+		t.Error("b only ran out of the request's budget and should stay in rotation")
+	}
+	for _, srv := range []*httptest.Server{a, b} {
+		if got := testutil.ToFloat64(p.metrics.attempts.WithLabelValues(srv.URL, "timeout")); got != 1 {
+			t.Errorf("%s: steer_backend_requests_total{code=\"timeout\"} = %v, want 1", srv.URL, got)
+		}
+	}
+}
+
+// A backend that sends the headers and then stalls gets past the backend
+// timeout, which only covers waiting for headers. The request timeout cuts
+// it off, but the 200 has already gone to the client, so all steer can do
+// is close the connection. That has to show up in the metrics, or they'd
+// say the request was a perfectly good 200.
+func TestStalledResponseIsCountedAsAborted(t *testing.T) {
+	release := make(chan struct{})
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "hello fr")
+		http.NewResponseController(w).Flush()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(backend.Close)
+	t.Cleanup(func() { close(release) })
+
+	p, err := New([]string{backend.URL}, RoundRobin, WithRequestTimeout(100*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A real server in front: ReverseProxy only aborts a response with a
+	// panic when it's running under one, and net/http catches the panic.
+	lb := httptest.NewServer(p)
+	t.Cleanup(lb.Close)
+
+	resp, err := http.Get(lb.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("got %d, want 200 (sent before the stall)", resp.StatusCode)
+	}
+	if err == nil {
+		t.Error("the body should have broken off, but it ended cleanly")
+	}
+	if string(body) != "hello fr" {
+		t.Errorf("got body %q, want the half that was sent", body)
+	}
+
+	if got := testutil.ToFloat64(p.metrics.aborted); got != 1 {
+		t.Errorf("steer_requests_aborted_total = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(p.metrics.requests.WithLabelValues("200")); got != 1 {
+		t.Errorf("steer_requests_total{code=\"200\"} = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(p.metrics.attempts.WithLabelValues(backend.URL, "timeout")); got != 1 {
+		t.Errorf("steer_backend_requests_total{code=\"timeout\"} = %v, want 1", got)
+	}
+}
+
+// A backend that drops the connection halfway through an answer, like a
+// process that crashed. In phase 5 this attempt wasn't counted at all.
+func TestBackendDyingMidResponseIsCountedAsAborted(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		io.WriteString(w, "hello fr")
+		http.NewResponseController(w).Flush()
+		panic(http.ErrAbortHandler) // net/http's way to drop the connection
+	}))
+	t.Cleanup(backend.Close)
+
+	p, err := New([]string{backend.URL}, RoundRobin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lb := httptest.NewServer(p)
+	t.Cleanup(lb.Close)
+
+	// With a Content-Length, ReverseProxy doesn't flush as it copies, so
+	// steer's 200 may still be in its buffer when the connection closes.
+	// The client might get the status and half a body, or only an EOF.
+	resp, err := http.Get(lb.URL)
+	if err == nil {
+		_, err = io.ReadAll(resp.Body)
+		resp.Body.Close()
+	}
+	if err == nil {
+		t.Error("the response should have broken off, but it ended cleanly")
+	}
+	if got := testutil.ToFloat64(p.metrics.attempts.WithLabelValues(backend.URL, "aborted")); got != 1 {
+		t.Errorf("steer_backend_requests_total{code=\"aborted\"} = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(p.metrics.aborted); got != 1 {
+		t.Errorf("steer_requests_aborted_total = %v, want 1", got)
+	}
+}
+
+// 192.0.2.0/24 is reserved for documentation, so nothing is ever there. On
+// most networks packets to it just vanish, which is the case a connect
+// timeout is for: nothing ever says no.
+func TestConnectTimeout(t *testing.T) {
+	const blackhole = "http://192.0.2.1:80"
+	p, err := New([]string{blackhole}, RoundRobin,
+		WithConnectTimeout(100*time.Millisecond), WithBackendTimeout(0), WithRequestTimeout(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	rec := do(t, p, http.MethodPost, strings.NewReader("order=1"))
+	elapsed := time.Since(start)
+	if testutil.ToFloat64(p.metrics.attempts.WithLabelValues(blackhole, "error")) == 1 {
+		t.Skip("this network rejects 192.0.2.1 straight away, so there's nothing to time out")
+	}
+	if rec.Code != http.StatusGatewayTimeout {
+		t.Errorf("got %d, want 504", rec.Code)
+	}
+	if elapsed > time.Second {
+		t.Errorf("took %s, want about 100ms", elapsed)
+	}
+}
+
+func TestTimeoutsReachTheTransport(t *testing.T) {
+	p, err := New(urls, RoundRobin, WithBackendTimeout(3*time.Second), WithRequestTimeout(7*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, ok := p.Backends()[0].Proxy.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("proxy uses %T, want steer's own *http.Transport", p.Backends()[0].Proxy.Transport)
+	}
+	if tr.ResponseHeaderTimeout != 3*time.Second {
+		t.Errorf("ResponseHeaderTimeout = %s, want 3s", tr.ResponseHeaderTimeout)
+	}
+	if p.requestTimeout != 7*time.Second {
+		t.Errorf("request timeout = %s, want 7s", p.requestTimeout)
+	}
+	// One transport for all backends, so one pool of idle connections.
+	for _, b := range p.Backends()[1:] {
+		if b.Proxy.Transport != tr {
+			t.Errorf("%s has its own transport", b.URL)
+		}
+	}
+}
+
+func TestNewRejectsNegativeTimeouts(t *testing.T) {
+	for _, opt := range []Option{
+		WithConnectTimeout(-time.Second),
+		WithBackendTimeout(-time.Second),
+		WithRequestTimeout(-time.Second),
+	} {
+		if _, err := New(urls, RoundRobin, opt); err == nil {
+			t.Error("New accepted a negative timeout")
+		}
+	}
+	// Zero means no limit, and is fine.
+	if _, err := New(urls, RoundRobin, WithBackendTimeout(0), WithRequestTimeout(0), WithConnectTimeout(0)); err != nil {
+		t.Errorf("New rejected zero timeouts: %v", err)
+	}
+}

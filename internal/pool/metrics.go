@@ -9,25 +9,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-// Option is an optional setting for New.
-type Option func(*config)
-
-type config struct {
-	buckets []float64 // latency histogram bucket boundaries, in seconds
-}
-
-// WithLatencyBuckets sets the upper boundaries of the latency histogram
-// buckets, in seconds. The default is Prometheus's DefBuckets, which run
-// from 5ms to 10s.
-//
-// The boundaries matter: a histogram only knows how many requests fell in
-// each bucket, so any percentile Prometheus calculates from it is a guess
-// somewhere inside one bucket. Put boundaries close to the latencies you
-// care about.
-func WithLatencyBuckets(seconds []float64) Option {
-	return func(c *config) { c.buckets = seconds }
-}
-
 // ParseBuckets turns a list like "5ms,250ms,1s" into bucket boundaries in
 // seconds. An empty string means "use the defaults" and returns nil.
 func ParseBuckets(s string) ([]float64, error) {
@@ -75,6 +56,9 @@ type metrics struct {
 	// A request that was retried shows up once per backend it tried.
 	attempts        *prometheus.CounterVec
 	attemptDuration *prometheus.HistogramVec
+
+	// Responses cut off partway through, after steer had started sending them.
+	aborted prometheus.Counter
 }
 
 func newMetrics(buckets []float64) *metrics {
@@ -92,7 +76,7 @@ func newMetrics(buckets []float64) *metrics {
 
 		attempts: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "steer_backend_requests_total",
-			Help: `Attempts sent to each backend, by status code, "error" if the backend couldn't be reached, or "canceled" if the client hung up.`,
+			Help: `Attempts sent to each backend, by status code, or by what went wrong: "error" (couldn't connect, or the connection broke before an answer), "timeout", "canceled" (the client hung up) or "aborted" (the answer broke off partway).`,
 		}, []string{"backend", "code"}),
 
 		attemptDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
@@ -100,6 +84,11 @@ func newMetrics(buckets []float64) *metrics {
 			Help:    "How long each attempt took, per backend.",
 			Buckets: buckets,
 		}, []string{"backend"}),
+
+		aborted: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "steer_requests_aborted_total",
+			Help: "Responses steer cut off partway through, because the backend stopped or the request ran out of time. Depending on how much had left steer, the client saw a status code and part of the body, or just a closed connection. These are also counted in steer_requests_total, under the status code steer had started to send.",
+		}),
 	}
 }
 
@@ -112,6 +101,7 @@ func (p *Pool) Register(reg prometheus.Registerer) error {
 		p.metrics.duration,
 		p.metrics.attempts,
 		p.metrics.attemptDuration,
+		p.metrics.aborted,
 	}
 	for _, b := range p.backends {
 		labels := prometheus.Labels{"backend": b.URL.String()}

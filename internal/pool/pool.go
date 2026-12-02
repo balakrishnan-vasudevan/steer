@@ -6,12 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"sync/atomic"
-
-	"github.com/prometheus/client_golang/prometheus"
+	"time"
 )
 
 // Backend is one upstream server, plus the proxy that forwards to it.
@@ -65,16 +65,17 @@ const (
 // Pool is a fixed list of backends, skipping any that are down. It is safe
 // to use from many goroutines at once.
 type Pool struct {
-	backends []*Backend
-	strategy Strategy
-	next     atomic.Uint64 // how many picks have been made so far
-	metrics  *metrics
+	backends       []*Backend
+	strategy       Strategy
+	next           atomic.Uint64 // how many picks have been made so far
+	metrics        *metrics
+	requestTimeout time.Duration // the whole request, retries included; 0 = no limit
 }
 
 // New builds a pool from backend URLs like "http://localhost:8081".
 // Backends start out alive; the health checker corrects that within one check.
-// Options, like WithLatencyBuckets, are optional settings; leave them out to
-// get the defaults.
+// Options, like WithLatencyBuckets or WithBackendTimeout, are optional
+// settings; leave them out to get the defaults.
 func New(rawURLs []string, strategy Strategy, opts ...Option) (*Pool, error) {
 	if len(rawURLs) == 0 {
 		return nil, errors.New("pool needs at least one backend")
@@ -83,15 +84,20 @@ func New(rawURLs []string, strategy Strategy, opts ...Option) (*Pool, error) {
 		return nil, fmt.Errorf("unknown strategy %q (want %q or %q)", strategy, RoundRobin, LeastConnections)
 	}
 
-	cfg := config{buckets: prometheus.DefBuckets}
+	cfg := defaultConfig()
 	for _, opt := range opts {
 		opt(&cfg)
 	}
-	if err := checkBuckets(cfg.buckets); err != nil {
+	if err := cfg.check(); err != nil {
 		return nil, err
 	}
 
-	p := &Pool{strategy: strategy, metrics: newMetrics(cfg.buckets)}
+	p := &Pool{
+		strategy:       strategy,
+		metrics:        newMetrics(cfg.buckets),
+		requestTimeout: cfg.requestTimeout,
+	}
+	transport := newTransport(cfg)
 	for _, raw := range rawURLs {
 		u, err := url.Parse(raw)
 		if err != nil {
@@ -102,6 +108,7 @@ func New(rawURLs []string, strategy Strategy, opts ...Option) (*Pool, error) {
 		}
 
 		proxy := httputil.NewSingleHostReverseProxy(u)
+		proxy.Transport = transport
 		proxy.ErrorHandler = recordFailure
 
 		b := &Backend{URL: u, Proxy: proxy}
@@ -159,6 +166,21 @@ func (p *Pool) Next(tried map[*Backend]bool) *Backend {
 // Backends returns the backends in the pool, in the order they were given.
 func (p *Pool) Backends() []*Backend {
 	return p.backends
+}
+
+// newTransport is the HTTP client side of steer: it opens and reuses the
+// connections to backends. It starts as a copy of Go's default transport,
+// which is what ReverseProxy used up to phase 5, with two timeouts that
+// default doesn't have. One transport is shared by every backend; it keeps
+// a separate set of idle connections for each one.
+func newTransport(cfg config) *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.DialContext = (&net.Dialer{
+		Timeout:   cfg.connectTimeout, // Go's default is 30s
+		KeepAlive: 30 * time.Second,   // same as Go's default
+	}).DialContext
+	t.ResponseHeaderTimeout = cfg.backendTimeout // Go's default is no limit
+	return t
 }
 
 // recordFailure replaces ReverseProxy's default error handler, which would

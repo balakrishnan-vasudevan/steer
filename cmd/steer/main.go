@@ -1,15 +1,20 @@
-// steer is our load balancer. Phase 5: Prometheus metrics and structured
-// logs, so you can see what it's doing without reading every log line.
+// steer is our load balancer. Phase 6: timeouts on both sides and graceful
+// shutdown, so a backend that never answers, a client that never finishes,
+// or a restart can't hold requests forever or drop them on the floor.
 package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/balakrishnan-vasudevan/steer/internal/pool"
@@ -32,13 +37,40 @@ func main() {
 	logLevel := flag.String("log-level", "info", "minimum log level: debug, info, warn or error")
 	latencyBuckets := flag.String("latency-buckets", "",
 		"latency histogram bucket boundaries, e.g. 1ms,5ms,250ms,300ms,1s (default: Prometheus's 5ms to 10s)")
+
+	// Timeouts. 0 means no limit for every one of them.
+	connectTimeout := flag.Duration("connect-timeout", pool.DefaultConnectTimeout,
+		"how long to wait for a backend to accept a connection")
+	backendTimeout := flag.Duration("backend-timeout", pool.DefaultBackendTimeout,
+		"how long to wait for a backend to start answering, per attempt")
+	requestTimeout := flag.Duration("request-timeout", pool.DefaultRequestTimeout,
+		"how long a whole request may take, retries and response included")
+	readHeaderTimeout := flag.Duration("read-header-timeout", 10*time.Second,
+		"how long a client may take to send its request headers")
+	idleTimeout := flag.Duration("idle-timeout", 60*time.Second,
+		"how long a client's kept-alive connection may sit idle")
+	shutdownTimeout := flag.Duration("shutdown-timeout", 20*time.Second,
+		"on SIGTERM or Ctrl-C, how long to wait for requests in flight before cutting them off")
 	flag.Parse()
 
 	if err := setupLogging(*logFormat, *logLevel); err != nil {
 		fatal("bad logging flags", err)
 	}
+	for name, d := range map[string]time.Duration{
+		"read-header-timeout": *readHeaderTimeout,
+		"idle-timeout":        *idleTimeout,
+		"shutdown-timeout":    *shutdownTimeout,
+	} {
+		if d < 0 {
+			fatal("bad timeout flags", fmt.Errorf("-%s %s can't be negative (use 0 for no limit)", name, d))
+		}
+	}
 
-	var opts []pool.Option
+	opts := []pool.Option{
+		pool.WithConnectTimeout(*connectTimeout),
+		pool.WithBackendTimeout(*backendTimeout),
+		pool.WithRequestTimeout(*requestTimeout),
+	}
 	buckets, err := pool.ParseBuckets(*latencyBuckets)
 	if err != nil {
 		fatal("bad -latency-buckets", err)
@@ -50,6 +82,13 @@ func main() {
 	p, err := pool.New(strings.Split(*backends, ","), pool.Strategy(*strategy), opts...)
 	if err != nil {
 		fatal("bad pool flags", err)
+	}
+
+	// A drain shorter than the request timeout can cut off requests that
+	// were going to finish in time. Not an error, but worth knowing.
+	if *shutdownTimeout > 0 && (*requestTimeout == 0 || *requestTimeout > *shutdownTimeout) {
+		slog.Warn("requests may outlast the shutdown timeout and be cut off on shutdown",
+			"request_timeout", requestTimeout.String(), "shutdown_timeout", shutdownTimeout.String())
 	}
 
 	// A registry of our own, rather than Prometheus's global one, so /metrics
@@ -64,22 +103,46 @@ func main() {
 		fatal("registering metrics", err)
 	}
 
+	// ctx is cancelled by Ctrl-C (SIGINT) or SIGTERM, which is how
+	// Kubernetes, systemd and docker stop a process. Once it fires, signals
+	// go back to their default behavior, so a second Ctrl-C kills steer
+	// straight away instead of waiting for the drain.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	context.AfterFunc(ctx, stop)
+
 	// /metrics gets its own port. On the main port every path is forwarded
-	// to a backend, so steer can't claim any path there for itself.
+	// to a backend, so steer can't claim any path there for itself. It stays
+	// up while steer drains, so you can watch requests in flight go to zero.
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
+	metricsSrv := newServer(mux, *readHeaderTimeout, *idleTimeout)
+	metricsSrv.Addr = *metricsListen
 	go func() {
-		mux := http.NewServeMux()
-		mux.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
 		slog.Info("metrics listening", "addr", *metricsListen)
-		fatal("metrics server stopped", http.ListenAndServe(*metricsListen, mux))
+		if err := metricsSrv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+			fatal("metrics server stopped", err)
+		}
 	}()
 
-	go p.HealthCheck(context.Background(), *healthPath, *healthInterval, *healthTimeout)
+	go p.HealthCheck(ctx, *healthPath, *healthInterval, *healthTimeout)
 
+	// Listening separately from serving means a port that's already taken
+	// is reported before steer claims to be listening.
+	ln, err := net.Listen("tcp", *listen)
+	if err != nil {
+		fatal("can't listen", err)
+	}
 	for _, b := range p.Backends() {
 		slog.Info("backend", "url", b.URL.String())
 	}
 	slog.Info("steer listening", "addr", *listen, "strategy", *strategy)
-	fatal("steer stopped", http.ListenAndServe(*listen, p))
+
+	err = run(ctx, newServer(p, *readHeaderTimeout, *idleTimeout), ln, *shutdownTimeout)
+	metricsSrv.Close()
+	if err != nil {
+		fatal("steer stopped", err)
+	}
+	slog.Info("steer stopped cleanly")
 }
 
 // setupLogging makes every slog call in the program write in the chosen
