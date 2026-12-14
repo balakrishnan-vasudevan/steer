@@ -3,6 +3,7 @@
 package pool
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -26,6 +28,14 @@ type Backend struct {
 	// active counts requests this backend is handling right now. Every
 	// request changes it on the way in and out, so it's atomic too.
 	active atomic.Int64
+
+	// What real requests say about this backend (see eject.go). Times are
+	// Unix nanoseconds; zero means never.
+	ejectedUntil   atomic.Int64 // out of rotation until then
+	ejections      atomic.Int32 // ejections in a row, without a good answer in between
+	consecutive5xx atomic.Int32 // answers of 500 or more in a row
+
+	upSince atomic.Int64 // when a health check last put it back, for slow start
 }
 
 // Active reports how many requests this backend is handling right now.
@@ -46,6 +56,7 @@ func (b *Backend) SetAlive(alive bool, reason string) {
 		return
 	}
 	if alive {
+		b.upSince.Store(time.Now().UnixNano())
 		slog.Info("backend up", "backend", b.URL.String(), "reason", reason)
 		return
 	}
@@ -65,11 +76,13 @@ const (
 // Pool is a fixed list of backends, skipping any that are down. It is safe
 // to use from many goroutines at once.
 type Pool struct {
-	backends       []*Backend
-	strategy       Strategy
-	next           atomic.Uint64 // how many picks have been made so far
-	metrics        *metrics
-	requestTimeout time.Duration // the whole request, retries included; 0 = no limit
+	backends []*Backend
+	strategy Strategy
+	next     atomic.Uint64 // how many picks have been made so far
+	metrics  *metrics
+	cfg      config
+	retries  *retryBudget // nil means no limit
+	ejectMu  sync.Mutex   // held while deciding whether to eject a backend
 }
 
 // New builds a pool from backend URLs like "http://localhost:8081".
@@ -93,11 +106,12 @@ func New(rawURLs []string, strategy Strategy, opts ...Option) (*Pool, error) {
 	}
 
 	p := &Pool{
-		strategy:       strategy,
-		metrics:        newMetrics(cfg.buckets),
-		requestTimeout: cfg.requestTimeout,
+		strategy: strategy,
+		metrics:  newMetrics(cfg.buckets),
+		cfg:      cfg,
+		retries:  newRetryBudget(cfg.retryBudget),
 	}
-	transport := newTransport(cfg)
+	var urls []*url.URL
 	for _, raw := range rawURLs {
 		u, err := url.Parse(raw)
 		if err != nil {
@@ -106,7 +120,11 @@ func New(rawURLs []string, strategy Strategy, opts ...Option) (*Pool, error) {
 		if u.Scheme == "" || u.Host == "" {
 			return nil, fmt.Errorf("backend URL %q needs a scheme and host, e.g. http://localhost:8081", raw)
 		}
+		urls = append(urls, u)
+	}
 
+	transport := newTransport(cfg, urls, p.metrics)
+	for _, u := range urls {
 		proxy := httputil.NewSingleHostReverseProxy(u)
 		proxy.Transport = transport
 		proxy.ErrorHandler = recordFailure
@@ -125,10 +143,16 @@ func (p *Pool) Next(tried map[*Backend]bool) *Backend {
 	// then scanning separately could disagree if a backend changes state in
 	// between, and skipping forward from a dead backend would hand its whole
 	// share to whichever backend happens to come after it.
+	now := time.Now().UnixNano()
 	available := make([]*Backend, 0, len(p.backends))
+	weights := make([]float64, 0, len(p.backends))
+	slowStarting := false
 	for _, b := range p.backends {
-		if b.IsAlive() && !tried[b] {
+		if b.IsAlive() && !b.ejectedAt(now) && !tried[b] && !p.full(b) {
+			w := p.weight(b, now)
 			available = append(available, b)
+			weights = append(weights, w)
+			slowStarting = slowStarting || w < 1
 		}
 	}
 	if len(available) == 0 {
@@ -137,17 +161,22 @@ func (p *Pool) Next(tried map[*Backend]bool) *Backend {
 
 	n := p.next.Add(1) - 1
 	if p.strategy == RoundRobin {
+		if slowStarting {
+			return weightedPick(available, weights)
+		}
 		return available[n%uint64(len(available))]
 	}
 
-	// Least connections: the backends with the fewest requests in flight.
-	// Read each count once, because they change while we look.
-	counts := make([]int64, len(available))
-	fewest := int64(-1)
+	// Least connections: the backends with the fewest requests in flight,
+	// counting the one about to be sent. A backend in slow start counts as
+	// busier than it is: at a weight of 0.1, one request in flight counts
+	// as ten. Read each count once, because they change while we look.
+	scores := make([]float64, len(available))
+	best := -1.0
 	for i, b := range available {
-		counts[i] = b.Active()
-		if fewest < 0 || counts[i] < fewest {
-			fewest = counts[i]
+		scores[i] = float64(b.Active()+1) / weights[i]
+		if best < 0 || scores[i] < best {
+			best = scores[i]
 		}
 	}
 
@@ -156,11 +185,26 @@ func (p *Pool) Next(tried map[*Backend]bool) *Backend {
 	// backend comes first in the list.
 	tied := make([]*Backend, 0, len(available))
 	for i, b := range available {
-		if counts[i] == fewest {
+		if scores[i] == best {
 			tied = append(tied, b)
 		}
 	}
 	return tied[n%uint64(len(tied))]
+}
+
+// full reports whether b is at its cap of requests in flight.
+func (p *Pool) full(b *Backend) bool {
+	return p.cfg.maxInFlight > 0 && b.Active() >= int64(p.cfg.maxInFlight)
+}
+
+// anyInRotation reports whether any backend is up and not ejected, busy or not.
+func (p *Pool) anyInRotation() bool {
+	for _, b := range p.backends {
+		if b.InRotation() {
+			return true
+		}
+	}
+	return false
 }
 
 // Backends returns the backends in the pool, in the order they were given.
@@ -173,14 +217,51 @@ func (p *Pool) Backends() []*Backend {
 // which is what ReverseProxy used up to phase 5, with two timeouts that
 // default doesn't have. One transport is shared by every backend; it keeps
 // a separate set of idle connections for each one.
-func newTransport(cfg config) *http.Transport {
+func newTransport(cfg config, urls []*url.URL, m *metrics) *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
-	t.DialContext = (&net.Dialer{
+	dialer := &net.Dialer{
 		Timeout:   cfg.connectTimeout, // Go's default is 30s
 		KeepAlive: 30 * time.Second,   // same as Go's default
-	}).DialContext
+	}
+
+	// Count every new connection to each backend. A connection that's
+	// reused isn't dialled again, so this counts how often reuse didn't
+	// happen. The transport dials "host:port", so map that back to the
+	// backend's URL, to label it the same way as the other metrics.
+	names := map[string]string{}
+	for _, u := range urls {
+		names[dialAddr(u)] = u.String()
+	}
+	t.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		name, ok := names[addr]
+		if !ok {
+			name = addr
+		}
+		m.connections.WithLabelValues(name).Inc()
+		return dialer.DialContext(ctx, network, addr)
+	}
 	t.ResponseHeaderTimeout = cfg.backendTimeout // Go's default is no limit
+
+	// Go keeps at most 2 idle connections per backend (and 100 in all).
+	// When more than 2 requests to a backend finish at about the same time,
+	// the extra connections are closed, and the next burst has to open new
+	// ones.
+	t.MaxIdleConnsPerHost = cfg.maxIdlePerBackend
+	t.MaxIdleConns = cfg.maxIdlePerBackend * len(urls)
 	return t
+}
+
+// dialAddr is the address the transport dials for u: its host and port,
+// with the scheme's default port if the URL doesn't give one.
+func dialAddr(u *url.URL) string {
+	port := u.Port()
+	if port == "" {
+		port = "80"
+		if u.Scheme == "https" {
+			port = "443"
+		}
+	}
+	return net.JoinHostPort(u.Hostname(), port)
 }
 
 // recordFailure replaces ReverseProxy's default error handler, which would

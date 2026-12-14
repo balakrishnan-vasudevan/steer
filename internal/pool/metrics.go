@@ -59,6 +59,12 @@ type metrics struct {
 
 	// Responses cut off partway through, after steer had started sending them.
 	aborted prometheus.Counter
+
+	// Phase 7: what the fixes for each way steer broke are doing.
+	connections *prometheus.CounterVec // new connections opened to each backend
+	ejections   *prometheus.CounterVec
+	retries     *prometheus.CounterVec // retries sent, and retries the budget refused
+	shed        prometheus.Counter     // requests turned away because every backend was at its cap
 }
 
 func newMetrics(buckets []float64) *metrics {
@@ -85,6 +91,26 @@ func newMetrics(buckets []float64) *metrics {
 			Buckets: buckets,
 		}, []string{"backend"}),
 
+		connections: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "steer_backend_connections_opened_total",
+			Help: "New connections steer opened to each backend. Every request that couldn't reuse an idle connection opened one.",
+		}, []string{"backend"}),
+
+		ejections: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "steer_backend_ejections_total",
+			Help: "Times each backend was ejected: taken out of rotation for a while because real requests to it failed, whatever its health checks said.",
+		}, []string{"backend"}),
+
+		retries: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "steer_retries_total",
+			Help: `Retries after a failed attempt: "sent", or "denied" because retries had used up their share of the traffic (the retry budget).`,
+		}, []string{"result"}),
+
+		shed: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "steer_requests_shed_total",
+			Help: "Requests answered with a 503 straight away because every backend in rotation had as many requests in flight as -max-in-flight allows.",
+		}),
+
 		aborted: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "steer_requests_aborted_total",
 			Help: "Responses steer cut off partway through, because the backend stopped or the request ran out of time. Depending on how much had left steer, the client saw a status code and part of the body, or just a closed connection. These are also counted in steer_requests_total, under the status code steer had started to send.",
@@ -92,9 +118,9 @@ func newMetrics(buckets []float64) *metrics {
 	}
 }
 
-// Register exposes the pool's metrics through reg. The two per-backend
-// gauges aren't stored anywhere: they read the backend's current state
-// each time Prometheus scrapes.
+// Register exposes the pool's metrics through reg. The per-backend gauges
+// aren't stored anywhere: they read the backend's current state each time
+// Prometheus scrapes.
 func (p *Pool) Register(reg prometheus.Registerer) error {
 	collectors := []prometheus.Collector{
 		p.metrics.requests,
@@ -102,13 +128,17 @@ func (p *Pool) Register(reg prometheus.Registerer) error {
 		p.metrics.attempts,
 		p.metrics.attemptDuration,
 		p.metrics.aborted,
+		p.metrics.connections,
+		p.metrics.ejections,
+		p.metrics.retries,
+		p.metrics.shed,
 	}
 	for _, b := range p.backends {
 		labels := prometheus.Labels{"backend": b.URL.String()}
 		collectors = append(collectors,
 			prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 				Name:        "steer_backend_up",
-				Help:        "1 if the backend is in rotation, 0 if not.",
+				Help:        "1 if health checks say the backend is up, 0 if not. It's only in rotation if it's up and not ejected.",
 				ConstLabels: labels,
 			}, func() float64 {
 				if b.IsAlive() {
@@ -122,6 +152,23 @@ func (p *Pool) Register(reg prometheus.Registerer) error {
 				ConstLabels: labels,
 			}, func() float64 {
 				return float64(b.Active())
+			}),
+			prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+				Name:        "steer_backend_ejected",
+				Help:        "1 if the backend is ejected right now, 0 if not.",
+				ConstLabels: labels,
+			}, func() float64 {
+				if b.Ejected() {
+					return 1
+				}
+				return 0
+			}),
+			prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+				Name:        "steer_backend_weight",
+				Help:        "The backend's share of traffic compared with one that has been up a while: 1, or less during slow start.",
+				ConstLabels: labels,
+			}, func() float64 {
+				return p.weight(b, time.Now().UnixNano())
 			}),
 		)
 	}

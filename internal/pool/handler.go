@@ -20,17 +20,19 @@ const statusClientClosed = 499
 type failureKey struct{}
 
 // ServeHTTP forwards a request to a healthy backend. If the backend can't be
-// reached or doesn't answer in time, it's taken out of rotation and, when
-// that's safe, the request is retried on another one.
+// reached or doesn't answer in time, it's ejected (taken out of rotation for
+// a while) and, when that's safe and the retry budget allows, the request is
+// retried on another one.
 func (p *Pool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
+	p.retries.request()
 
 	// client is cancelled if the client hangs up. r's context gets steer's
 	// own deadline on top, so there are two ways a request can be cut short,
 	// and steer needs to tell them apart.
 	client := r.Context()
-	if p.requestTimeout > 0 {
-		ctx, cancel := context.WithTimeout(client, p.requestTimeout)
+	if p.cfg.requestTimeout > 0 {
+		ctx, cancel := context.WithTimeout(client, p.cfg.requestTimeout)
 		defer cancel()
 		r = r.WithContext(ctx)
 	}
@@ -84,18 +86,25 @@ func (p *Pool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// forward is the pick, try, maybe retry loop. It's a closure so it can
 	// update tried and last, which the deferred function above reads.
 	forward := func() {
-		for {
-			b := p.Next(tried)
-			if b == nil {
-				http.Error(rec, "no healthy backends", http.StatusServiceUnavailable)
+		b := p.Next(tried)
+		if b == nil {
+			if p.anyInRotation() {
+				// Turned away because every backend is at its cap.
+				p.metrics.shed.Inc()
+				http.Error(rec, "every backend is busy", http.StatusServiceUnavailable)
 				return
 			}
+			http.Error(rec, "no healthy backends", http.StatusServiceUnavailable)
+			return
+		}
+		for {
 			tried[b] = true
 			last = b
 
 			slog.Debug("picked backend", "path", r.URL.Path, "backend", b.URL.String(), "in_flight", b.Active())
 			err := b.serve(rec, r, p.metrics)
 			if err == nil {
+				p.answered(b, rec.status)
 				return
 			}
 
@@ -113,28 +122,35 @@ func (p *Pool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					"method", r.Method,
 					"path", r.URL.Path,
 					"backend", b.URL.String(),
-					"timeout", p.requestTimeout.String(),
+					"timeout", p.cfg.requestTimeout.String(),
 				)
 				http.Error(rec, "gateway timeout", http.StatusGatewayTimeout)
 				return
 			}
 
-			timeout := isTimeout(err)
-			retry := retryable(r)
-			slog.Warn("backend attempt failed",
+			// Retry if it's safe, there's another backend to try, and
+			// retries haven't used up their share of the traffic.
+			next, notRetried := p.retryOn(r, tried)
+			attrs := []any{
 				"method", r.Method,
 				"path", r.URL.Path,
 				"backend", b.URL.String(),
 				"error", err.Error(),
-				"will_retry", retry,
-			)
+				"will_retry", next != nil,
+			}
+			if next == nil {
+				attrs = append(attrs, "why_not", notRetried)
+			}
+			slog.Warn("backend attempt failed", attrs...)
+
+			timeout := isTimeout(err)
 			reason := "request failed"
 			if timeout {
 				reason = "request timed out"
 			}
-			b.SetAlive(false, reason)
+			p.failed(b, reason)
 
-			if !retry {
+			if next == nil {
 				if timeout {
 					http.Error(rec, "gateway timeout", http.StatusGatewayTimeout)
 				} else {
@@ -142,10 +158,28 @@ func (p *Pool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 				return
 			}
+			b = next
 		}
 	}
 	forward()
 	finished = true
+}
+
+// retryOn returns the backend to retry r on, or nil and the reason not to.
+func (p *Pool) retryOn(r *http.Request, tried map[*Backend]bool) (*Backend, string) {
+	if !retryable(r) {
+		return nil, "not safe to send twice"
+	}
+	next := p.Next(tried)
+	if next == nil {
+		return nil, "no other backend to try"
+	}
+	if !p.retries.allow() {
+		p.metrics.retries.WithLabelValues("denied").Inc()
+		return nil, "retry budget used up"
+	}
+	p.metrics.retries.WithLabelValues("sent").Inc()
+	return next, ""
 }
 
 // retryable reports whether a request can safely be sent a second time.

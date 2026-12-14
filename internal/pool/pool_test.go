@@ -193,7 +193,7 @@ func TestRetriesGetOnAnotherBackend(t *testing.T) {
 	if rec.Code != http.StatusOK || rec.Body.String() != "live" {
 		t.Errorf("got %d %q, want 200 \"live\"", rec.Code, rec.Body.String())
 	}
-	if p.Backends()[0].IsAlive() {
+	if p.Backends()[0].InRotation() {
 		t.Error("dead backend should have been taken out of rotation")
 	}
 }
@@ -219,8 +219,24 @@ func TestAllBackendsDownIs503(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	for _, b := range p.Backends() {
+		b.SetAlive(false, "test")
+	}
 	if rec := do(t, p, http.MethodGet, nil); rec.Code != http.StatusServiceUnavailable {
 		t.Errorf("got %d, want 503", rec.Code)
+	}
+}
+
+// When every backend steer tries fails, the client gets the last failure,
+// not "no healthy backends". Up to phase 6 it got a 503: by the time steer
+// looked for another backend to retry on, it had marked them all down.
+func TestEveryBackendFailingIs502(t *testing.T) {
+	p, err := New([]string{deadURL(), deadURL()}, RoundRobin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := do(t, p, http.MethodGet, nil); rec.Code != http.StatusBadGateway {
+		t.Errorf("got %d, want 502", rec.Code)
 	}
 }
 
@@ -248,7 +264,7 @@ func TestClientCancelKeepsBackendAlive(t *testing.T) {
 	}()
 	p.ServeHTTP(httptest.NewRecorder(), req)
 
-	if !p.Backends()[0].IsAlive() {
+	if !p.Backends()[0].InRotation() {
 		t.Error("backend was marked down because the client went away")
 	}
 	// The metrics must say the client left, not that the backend failed.
@@ -466,7 +482,7 @@ func TestMetricsCountRequestsAndAttempts(t *testing.T) {
 	}
 }
 
-func TestMetricsCount503(t *testing.T) {
+func TestMetricsCountEveryAttemptFailing(t *testing.T) {
 	a, b := deadURL(), deadURL()
 	p, err := New([]string{a, b}, RoundRobin)
 	if err != nil {
@@ -474,8 +490,8 @@ func TestMetricsCount503(t *testing.T) {
 	}
 	do(t, p, http.MethodGet, nil)
 
-	if got := testutil.ToFloat64(p.metrics.requests.WithLabelValues("503")); got != 1 {
-		t.Errorf("requests{code=503} = %v, want 1", got)
+	if got := testutil.ToFloat64(p.metrics.requests.WithLabelValues("502")); got != 1 {
+		t.Errorf("requests{code=502} = %v, want 1", got)
 	}
 	for _, u := range []string{a, b} {
 		if got := testutil.ToFloat64(p.metrics.attempts.WithLabelValues(u, "error")); got != 1 {
@@ -505,7 +521,7 @@ func TestRegisterExposesBackendGauges(t *testing.T) {
 steer_backend_in_flight{backend="http://localhost:8081"} 3
 steer_backend_in_flight{backend="http://localhost:8082"} 0
 steer_backend_in_flight{backend="http://localhost:8083"} 0
-# HELP steer_backend_up 1 if the backend is in rotation, 0 if not.
+# HELP steer_backend_up 1 if health checks say the backend is up, 0 if not. It's only in rotation if it's up and not ejected.
 # TYPE steer_backend_up gauge
 steer_backend_up{backend="http://localhost:8081"} 1
 steer_backend_up{backend="http://localhost:8082"} 0
@@ -652,7 +668,7 @@ func TestBackendTimeoutIs504ForPost(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Errorf("took %s, want about 50ms", elapsed)
 	}
-	if p.Backends()[0].IsAlive() {
+	if p.Backends()[0].InRotation() {
 		t.Error("a backend that timed out should be out of rotation")
 	}
 	if got := testutil.ToFloat64(p.metrics.attempts.WithLabelValues(hung.URL, "timeout")); got != 1 {
@@ -700,10 +716,10 @@ func TestRequestTimeoutCoversRetries(t *testing.T) {
 	if elapsed < 400*time.Millisecond || elapsed > 550*time.Millisecond {
 		t.Errorf("took %s, want just over the 400ms request timeout", elapsed)
 	}
-	if p.Backends()[0].IsAlive() {
+	if p.Backends()[0].InRotation() {
 		t.Error("a used its whole backend timeout and should be out of rotation")
 	}
-	if !p.Backends()[1].IsAlive() {
+	if !p.Backends()[1].InRotation() {
 		t.Error("b only ran out of the request's budget and should stay in rotation")
 	}
 	for _, srv := range []*httptest.Server{a, b} {
@@ -841,8 +857,12 @@ func TestTimeoutsReachTheTransport(t *testing.T) {
 	if tr.ResponseHeaderTimeout != 3*time.Second {
 		t.Errorf("ResponseHeaderTimeout = %s, want 3s", tr.ResponseHeaderTimeout)
 	}
-	if p.requestTimeout != 7*time.Second {
-		t.Errorf("request timeout = %s, want 7s", p.requestTimeout)
+	if p.cfg.requestTimeout != 7*time.Second {
+		t.Errorf("request timeout = %s, want 7s", p.cfg.requestTimeout)
+	}
+	// Phase 7: room for 100 idle connections to each backend, not Go's 2.
+	if tr.MaxIdleConnsPerHost != 100 || tr.MaxIdleConns != 300 {
+		t.Errorf("MaxIdleConnsPerHost = %d, MaxIdleConns = %d, want 100 and 300", tr.MaxIdleConnsPerHost, tr.MaxIdleConns)
 	}
 	// One transport for all backends, so one pool of idle connections.
 	for _, b := range p.Backends()[1:] {

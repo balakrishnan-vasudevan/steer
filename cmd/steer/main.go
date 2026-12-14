@@ -1,6 +1,10 @@
-// steer is our load balancer. Phase 6: timeouts on both sides and graceful
-// shutdown, so a backend that never answers, a client that never finishes,
-// or a restart can't hold requests forever or drop them on the floor.
+// steer is our load balancer. Phase 7: fixes for the ways it broke when I
+// broke it on purpose. Backends whose real requests fail are ejected for a
+// while, longer each time; retries are capped as a share of traffic; a
+// backend that has just come back starts with a small share; idle
+// connections to backends are kept for reuse instead of closed; and each
+// backend can be given a cap on requests in flight, past which steer turns
+// requests away instead of piling them onto an overloaded backend.
 package main
 
 import (
@@ -51,6 +55,22 @@ func main() {
 		"how long a client's kept-alive connection may sit idle")
 	shutdownTimeout := flag.Duration("shutdown-timeout", 20*time.Second,
 		"on SIGTERM or Ctrl-C, how long to wait for requests in flight before cutting them off")
+
+	// Phase 7.
+	maxIdle := flag.Int("max-idle-per-backend", pool.DefaultMaxIdlePerBackend,
+		"idle connections to keep open to each backend, ready for reuse (Go's default is 2)")
+	eject5xx := flag.Int("eject-5xx", pool.DefaultEject5xx,
+		"eject a backend after this many answers of 500 or more in a row (0: never for 5xx)")
+	ejectTime := flag.Duration("eject-time", pool.DefaultEjectTime,
+		"how long a backend's first ejection lasts; each one after it in a row lasts twice as long, up to 5m (0: no ejection, a failed request marks the backend down as in phase 6)")
+	maxEjectPercent := flag.Int("max-eject-percent", pool.DefaultMaxEjectPercent,
+		"most backends that can be ejected at once, as a percentage (at least one can always be)")
+	retryBudget := flag.Float64("retry-budget", pool.DefaultRetryBudget,
+		"retries can add at most this share to the traffic, e.g. 0.2 for 20% (0: no limit)")
+	slowStart := flag.Duration("slow-start", 0,
+		"ramp a backend that has just come back from a tenth of its share to all of it over this long (0: off)")
+	maxInFlight := flag.Int("max-in-flight", 0,
+		"most requests to send each backend at once; when every backend is at it, answer 503 straight away (0: no cap)")
 	flag.Parse()
 
 	if err := setupLogging(*logFormat, *logLevel); err != nil {
@@ -70,6 +90,11 @@ func main() {
 		pool.WithConnectTimeout(*connectTimeout),
 		pool.WithBackendTimeout(*backendTimeout),
 		pool.WithRequestTimeout(*requestTimeout),
+		pool.WithMaxIdlePerBackend(*maxIdle),
+		pool.WithEjection(*eject5xx, *ejectTime, *maxEjectPercent),
+		pool.WithRetryBudget(*retryBudget),
+		pool.WithSlowStart(*slowStart),
+		pool.WithMaxInFlight(*maxInFlight),
 	}
 	buckets, err := pool.ParseBuckets(*latencyBuckets)
 	if err != nil {
